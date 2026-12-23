@@ -1,6 +1,7 @@
 'use strict';
 const path = require('node:path');
 const { parse, nodes } = require('./structure');
+const { chunkGraph } = require('./chunkGraph');
 
 // The inspected modular build contains ~17,600 JS chunks (~516 MiB), including
 // translations. Bound cumulative reads, but retain only role candidates.
@@ -40,11 +41,14 @@ function entryModules(html) {
     if (!attributes.get('src')) throw new Error('Unsupported inline webview module');
     entries.push(localModule('webview/index.html', attributes.get('src')));
   }
-  if (entries.length < 1 || entries.length > 8) throw new Error('Expected bounded external webview entry modules');
-  return [...new Set(entries)];
+  if (!entries.length) throw new Error('Expected external webview entry modules');
+  const unique = [...new Set(entries)];
+  // Entry chunks share the graph's resource budget. Bundler changes may split
+  // startup into more scripts without changing any filtering interface.
+  if (unique.length > MAX_MODULES) throw new Error('Webview import graph exceeds module limit');
+  return unique;
 }
-function imports(source) {
-  const tree = parse(source);
+function imports(tree) {
   const result = [];
   for (const node of nodes(tree, item => ['ImportDeclaration', 'ImportExpression', 'ExportNamedDeclaration', 'ExportAllDeclaration'].includes(item.type))) {
     if (!node.source) continue;
@@ -66,6 +70,7 @@ async function discoverModules(read, complete, retain = () => true) {
   const html = await read('webview/index.html');
   let queue = entryModules(html.toString('utf8'));
   const seen = new Set(), assets = [];
+  const chunks = chunkGraph(localModule);
   let total = 0;
   while (queue.length) {
     const nextLayer = new Set();
@@ -80,10 +85,12 @@ async function discoverModules(read, complete, retain = () => true) {
       const source = bytes.toString('utf8');
       if (!Buffer.from(source).equals(bytes)) throw new Error('Webview module is not UTF-8');
       if (retain(bytes)) assets.push({ relativePath, bytes });
-      for (const { specifier } of imports(source)) {
+      const tree = parse(source);
+      for (const { specifier } of imports(tree)) {
         const next = localModule(relativePath, specifier);
         if (!seen.has(next)) nextLayer.add(next);
       }
+      for (const next of chunks(tree, relativePath)) if (!seen.has(next)) nextLayer.add(next);
     }
     // Finish each import-distance layer before selecting roles. A tie at that
     // distance is ambiguous. Once all roles are verified, do not traverse more

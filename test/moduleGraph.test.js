@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { discoverModules, assetPath } = require('../src/patch/moduleGraph');
+const { discoverModules, assetPath, entryModules } = require('../src/patch/moduleGraph');
 const { recognize, discoverRoleModules } = require('../src/patch/structuralInstallation');
 const { selectDefinition, sha256, transform } = require('../src/patch/integrity');
 const { locateInstallation, installationTargets } = require('../src/codexLocator');
@@ -57,6 +57,39 @@ async function temporaryInstallation(t, files) {
     await locateInstallation(root, profile, restoration), restoration);
   return { root, profile, resolve };
 }
+
+test('thirteen startup modules use the shared graph budget and still patch and restore normally', async t => {
+  const html = await fs.readFile(path.join(__dirname, 'fixtures', 'manyEntries.html'), 'utf8');
+  const entries = entryModules(html);
+  assert.equal(entries.length, 13);
+  assert.deepEqual(entryModules(html + '<script type="module" src="./assets/883398.ea23aa2318.js"></script>'), entries);
+  const f = await fixtures();
+  const files = new Map([['out/extension.js', f.host], ['webview/index.html', html],
+    ...entries.map((file, index) => [file, index === entries.length - 1 ? `${f.app}\n${f.header}` : 'export {};'])]);
+  const reads = [];
+  const assets = await discoverRoleModules(graphReader(files, reads));
+  assert.ok(entries.every(file => reads.includes(file)));
+  assert.equal(recognize(Buffer.from(f.host), assets).length, 2);
+  const installed = await temporaryInstallation(t, files);
+  const targets = await installed.resolve();
+  await changeAll(targets, 'apply');
+  assert.ok((await changeAll(await installed.resolve(), 'apply')).every(result => !result.changed));
+  await changeAll(await installed.resolve(true), 'restore');
+  for (const item of targets) assert.equal(await fs.readFile(item.target, 'utf8'), files.get(path.relative(installed.root, item.target)));
+  assert.equal((await assessPackage(profiles[0], Buffer.from(f.host), graphReader(files), '99.8.7')).status, 'recognized-structure');
+});
+
+test('startup discovery retains graph limits and refuses unsafe or missing entrypoints', () => {
+  const large = Array.from({ length: 20001 }, (_, i) => `<script type="module" src="./assets/${i}.js"></script>`).join('');
+  assert.throws(() => entryModules(large), /Webview HTML exceeds size limit/);
+  assert.equal(entryModules(Array.from({ length: 64 }, (_, i) => `<script type="module" src="./assets/${i}.js"></script>`).join('')).length, 64);
+  for (const html of ['<script src="./assets/classic.js"></script>', '<script type="module"></script>',
+    '<script type="module" src="https://example.com/a.js"></script>', '<script type="module" src="../outside.js"></script>',
+    '<base href="https://example.com"><script type="module" src="./assets/a.js"></script>',
+    '<script type="module" src="./assets/a.js" src="./assets/b.js"></script>']) {
+    assert.throws(() => entryModules(html));
+  }
+});
 
 for (const [kind, count] of [['combined', 3], ['split', 4], ['single', 2], ['local-only', 3]]) {
   test(`${kind} layout discovers roles without filename prefixes, patches and restores ${count} targets`, async t => {
@@ -192,4 +225,55 @@ test('unknown native picker does not block sidebar installation and diagnostics 
   assert.equal(failed.target, targets[0].target);
   assert.equal(failed.currentSHA256, sha256(await fs.readFile(targets[0].target)));
   assert.match(failed.compatibility, /SHA-256 mismatch/);
+});
+
+async function rspackLayout() {
+  const f = await fixtures();
+  const boot = 'var registry={boot(m,exports,load){load.e(101);load.e(202);load.e(303);load.e(404)}};'+
+    'function requireModule(){}requireModule.m=registry;'+
+    'requireModule.u=id=>`assets/async/${id}.${({101:"aaaa1111",202:"bbbb2222",303:"cccc3333",404:"dddd4444",505:"eeee5555"})[id]}.js`;';
+  const wrap = (id, source) => `export const __webpack_modules__={${id}(m,exports,load){${source}}};`;
+  return new Map([
+    ['out/extension.js', f.host], ['webview/index.html', '<script type="module" src="./assets/boot.js"></script>'],
+    ['webview/assets/boot.js', boot],
+    ['webview/assets/async/101.aaaa1111.js', wrap('events', f.notification)],
+    ['webview/assets/async/202.bbbb2222.js', wrap('row', f.localRow)],
+    ['webview/assets/async/303.cccc3333.js', wrap('history', f.localHeader)],
+    ['webview/assets/async/404.dddd4444.js', wrap('history', f.localHeader)],
+    ['webview/assets/async/505.eeee5555.js', 'throw new Error("Unreferenced vendor code must never execute");']
+  ]);
+}
+
+test('Rspack follows literal chunk requests, patches every same-module history copy, and restores them exactly', async t => {
+  const files = await rspackLayout(), reads = [];
+  const assets = await discoverRoleModules(graphReader(files, reads));
+  assert.ok(!reads.includes('webview/assets/async/505.eeee5555.js'));
+  assert.equal(assets.length, 4);
+  const installed = await temporaryInstallation(t, files);
+  const targets = await installed.resolve();
+  assert.equal(targets.length, 5);
+  await changeAll(targets, 'apply');
+  const receipt = JSON.parse(await fs.readFile(receiptPath(targets[0].target), 'utf8'));
+  assert.equal(receipt.schema, 3);
+  assert.equal(receipt.targets.filter(target => target.moduleIds?.history === 'history').length, 2);
+  const malformed = structuredClone(receipt);
+  malformed.targets.at(-1).moduleIds.history = 'different';
+  assert.throws(() => validate(malformed, installed.profile.version), /module copies/);
+  assert.ok((await changeAll(await installed.resolve(), 'apply')).every(result => !result.changed));
+  await changeAll(await installed.resolve(true), 'restore');
+  for (const item of targets) assert.equal(await fs.readFile(item.target, 'utf8'), files.get(path.relative(installed.root, item.target)));
+});
+
+test('Rspack rejects distinct modules competing for a role and unsafe or ambiguous chunk tables', async () => {
+  const files = await rspackLayout();
+  const copy = 'webview/assets/async/404.dddd4444.js';
+  files.set(copy, files.get(copy).replace('__webpack_modules__={history(', '__webpack_modules__={different('));
+  await assert.rejects(discoverRoleModules(graphReader(files)), /Ambiguous Codex history role/);
+  for (const fault of ['hash', 'duplicate', 'runtime']) {
+    const changed = await rspackLayout();
+    const boot = changed.get('webview/assets/boot.js');
+    changed.set('webview/assets/boot.js', fault === 'hash' ? boot.replace('aaaa1111', '../escape')
+      : fault === 'duplicate' ? boot.replace('202:"bbbb2222"', '101:"bbbb2222"') : boot + boot.replaceAll('requireModule', 'anotherRuntime'));
+    await assert.rejects(discoverRoleModules(graphReader(changed)), /chunk/);
+  }
 });

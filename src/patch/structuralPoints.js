@@ -86,13 +86,32 @@ function hostDefinition(bytes) {
   catch { /* Optional picker additions must not prevent safe sidebar filtering. */ }
   if (native) points.push(native);
   const initialize = method('initializeWebview');
-  const params = initialize.value.params;
-  if (!initialize.value.async || params.length < 3 || params.slice(0, 3).some(param => param.type !== 'Identifier')) {
-    throw new Error('Unrecognized webview initialization interface');
-  }
+  const { webview, onDispose } = webviewInitialization(initialize.value);
   points.push(point(source, initialize, 'live preferences', [insertion(initialize.value.body.start + 1,
-    `\n${scopeSource}${helper('viewUpdates.js')}\nconst codexScopePlsUpdates=codexScopePlsSubscribeView(require("vscode"),${id(params[0])},${id(params[2])});this.subscriptions.push(codexScopePlsUpdates,codexScopePlsUpdates.viewDisposal);\n`)]));
+    `\n${scopeSource}${helper('viewUpdates.js')}\nconst codexScopePlsUpdates=codexScopePlsSubscribeView(require("vscode"),${webview},${onDispose});this.subscriptions.push(codexScopePlsUpdates,codexScopePlsUpdates.viewDisposal);\n`)]));
   return { ...definition(bytes, points), nativeSessionDisplay: native ? 'filtered' : 'stock' };
+}
+
+function webviewInitialization(fn) {
+  const params = fn.params, first = params[0];
+  if (fn.async && !fn.generator && first?.type === 'Identifier') {
+    // Newer Codex passes the panel/view itself. Identify its named interface
+    // independently of local aliases, declaration order or extra parameters.
+    const properties = new Set(nodes(fn.body, node => node.type === 'MemberExpression' &&
+      !node.computed && node.object.name === first.name, true).map(node => node.property.name));
+    for (const binding of nodes(fn.body, node => node.type === 'VariableDeclarator' &&
+      node.init?.type === 'Identifier' && node.init.name === first.name && node.id.type === 'ObjectPattern', true)) {
+      for (const property of binding.id.properties) if (!property.computed) properties.add(property.key?.name);
+    }
+    if (properties.has('webview') && properties.has('onDidDispose')) {
+      return { webview: `${first.name}.webview`, onDispose: `codexScopePlsDispose=>${first.name}.onDidDispose(codexScopePlsDispose)` };
+    }
+    // Older releases pass webview, role and disposal event separately.
+    if (params.length >= 3 && params.slice(0, 3).every(param => param.type === 'Identifier')) {
+      return { webview: id(first), onDispose: id(params[2]) };
+    }
+  }
+  throw new Error('Unrecognized webview initialization interface');
 }
 
 function nativePickerPoint(source, tree) {
@@ -132,6 +151,7 @@ function nativePickerPoint(source, tree) {
 // bindings needed by our additions.
 const rowPattern = stmt('switch($entry.kind){case`remote`:{let $r;return $cache[$s0]!==$entry||$cache[$s1]!==$remote?($r=$remote($entry),$cache[$s0]=$entry,$cache[$s1]=$remote,$cache[$s2]=$r):$r=$cache[$s2],$r}case`local`:{let $l;return $cache[$s3]!==$entry||$cache[$s4]!==$local?($l=$local($entry),$cache[$s3]=$entry,$cache[$s4]=$local,$cache[$s5]=$l):$l=$cache[$s5],$l}}');
 const localRowReturn = stmt('return $cache[$s0]!==$entry||$cache[$s1]!==$render?($result=$render($entry),$cache[$s0]=$entry,$cache[$s1]=$render,$cache[$s2]=$result):$result=$cache[$s2],$result;');
+const localRowRenderFirstReturn = stmt('return $cache[$s0]!==$render||$cache[$s1]!==$entry?($result=$render($entry),$cache[$s0]=$render,$cache[$s1]=$entry,$cache[$s2]=$result):$result=$cache[$s2],$result;');
 function notificationDefinition(bytes) {
   const { source, tree } = sourceTree(bytes);
   const parser = one(nodes(tree, node => node.type === 'FunctionDeclaration' && !node.async && !node.generator &&
@@ -153,14 +173,17 @@ function rowDefinition(bytes) {
   const { source, tree } = sourceTree(bytes);
   const switched = matches(tree, rowPattern);
   const local = nodes(tree, node => node.type === 'FunctionDeclaration').flatMap(fn => {
-    const terminal = fn.body.body.at(-1), captures = match(localRowReturn, terminal);
+    const terminal = fn.body.body.at(-1), captures = match(localRowReturn, terminal) || match(localRowRenderFirstReturn, terminal);
     if (!captures) return [];
     const entry = id(captures.$entry);
+    const override = nodes(fn.body, node => node.type === 'VariableDeclarator' && node.id.name === entry &&
+      match(expr('$rename.pendingEntry??$original'), node.init), true);
+    const original = override.length === 1 ? id(override[0].init.right) : entry;
     const props = nodes(fn.body, node => node.type === 'VariableDeclarator' && node.id.type === 'ObjectPattern' &&
-      node.id.properties.some(property => property.key?.name === 'entry' && property.value.name === entry), true);
-    if (props.length !== 1 || matches(fn.body, expr(`${entry}.conversationId`), true).length < 1 ||
-      matches(fn.body, expr(`${entry}.summary??null`), true).length !== 1) return [];
-    return [{ fn, terminal, captures }];
+      node.id.properties.some(property => property.key?.name === 'entry' && property.value.name === original), true);
+    if (props.length !== 1 || matches(fn.body, expr(`${original}.conversationId`), true).length < 1 ||
+      matches(fn.body, expr(`${original}.summary??null`), true).length !== 1) return [];
+    return [{ fn, terminal, captures, override: override.length === 1 }];
   });
   one([...switched, ...local], 'final row boundary');
   if (local.length) {
@@ -169,6 +192,12 @@ function rowDefinition(bytes) {
     const slots = [captures.$s0, captures.$s1, captures.$s2].map(node => node.value);
     if (cache.cache !== id(captures.$cache) || !slots.every((slot, i) => Number.isInteger(slot) && slot === slots[0] + i) ||
       slots[0] < 0 || slots[2] >= cache.size.value) throw new Error('Invalid local row cache boundary');
+    if (local[0].override) {
+      // Inline rename can substitute the displayed entry. Scope the effective
+      // entry at the final render boundary, after every vendor hook has run.
+      return definition(bytes, [point(source, fn, 'final effective local row display', [insertion(terminal.start,
+        `\n${visibleSource}\nif(!codexScopePlsVisible({kind:"local",conversationId:${entry}.conversationId},${entry}.summary??null,codexScopePlsReadViewScope(document)))return null;\n`)])]);
+    }
     const fallback = one(matches(fn.body, expr(`${entry}.summary??null`), true), 'local row summary');
     const binding = one(nodes(fn.body, node => node.type === 'VariableDeclarator' && node.init === fallback.node, true), 'local summary binding');
     const resolved = matches(fn.body, expr(`$store($selector,$key)??${id(binding.id)}`), true);
@@ -219,11 +248,20 @@ const mergedPattern = stmt(mergedPatternSource);
 const localMergedPattern = stmt('function $merge($locals){let $worktrees=$getWorktrees(),$pending=$atom($pendingAtom),$ids=(0,$react.useMemo)(()=>$locals.map($row=>$row.conversationId),[$locals]),$clients=$select($clientAtom,$ids),$background=$getBackground(),$memo=(0,$react.useRef)(new Map);return(0,$react.useMemo)(()=>{let $entries=$reconcile($derive({localConversations:$locals,pendingWorktrees:$worktrees,pendingThreadStarts:$pending,threadSortKey:$sort,isBackgroundSubagentsEnabled:$background,clientThreadIdsByConversationId:$clients}),$memo.current);return $memo.current=new Map($entries.map($entry=>[$entry.key,$entry])),$entries},[$clients,$background,$locals,$worktrees,$pending])}');
 
 function cacheGuard(fn, node, cache, edits, source) {
-  const branch = one(nodes(fn.body, candidate => candidate.type === 'ConditionalExpression' &&
+  const conditional = nodes(fn.body, candidate => candidate.type === 'ConditionalExpression' &&
     candidate.consequent.start <= node.start && candidate.consequent.end >= node.end &&
-    match(expr(`$rendered=${cache.cache}[$slot]`), candidate.alternate) && candidate.consequent.type === 'SequenceExpression', true), 'render cache branch');
+    match(expr(`$rendered=${cache.cache}[$slot]`), candidate.alternate) && candidate.consequent.type === 'SequenceExpression', true);
+  const statements = nodes(fn.body, candidate => candidate.type === 'IfStatement' &&
+    candidate.consequent.type === 'BlockStatement' && candidate.consequent.start <= node.start &&
+    candidate.consequent.end >= node.end && candidate.alternate?.type === 'ExpressionStatement' &&
+    match(expr(`$rendered=${cache.cache}[$slot]`), candidate.alternate.expression), true);
+  const branch = one([...conditional, ...statements], 'render cache branch');
   const slot = cache.next++;
   edits.push(replacement(branch.test, `(${text(source, branch.test)})||${cache.cache}[${slot}]!==${scopeName}`));
+  if (branch.type === 'IfStatement') {
+    edits.push(insertion(branch.consequent.end - 1, `;${cache.cache}[${slot}]=${scopeName};`));
+    return;
+  }
   const rendered = id(branch.alternate.left);
   edits.push(insertion(branch.consequent.end, `,${cache.cache}[${slot}]=${scopeName},${rendered}`));
 }
@@ -234,6 +272,10 @@ function headerDefinition(bytes) {
     matches(tree, key === 'id' ? mergedPattern : stmt(mergedPatternSource.replace('$row.id', '$row.conversationId')))
       .map(found => ({ ...found, conversationKey: key })));
   const local = matches(tree, localMergedPattern);
+  if (!local.length && !mergedVariants.length) {
+    const projected = projectedHistoryHook(tree);
+    if (projected) return localHeaderDefinition(bytes, source, tree, projected);
+  }
   if (local.length) {
     one([...mergedVariants, ...local], 'derived history hook');
     return localHeaderDefinition(bytes, source, tree, local[0]);
@@ -300,6 +342,26 @@ function headerDefinition(bytes) {
   points.push(inlineHistoryPoint(source, tree, react, ['mergedTasks', 'tasksQuery']));
   return definition(bytes, points);
 }
+function projectedHistoryHook(tree) {
+  const found = nodes(tree, node => node.type === 'FunctionDeclaration' && node.params.length === 1 &&
+    node.params[0].type === 'Identifier').flatMap(fn => {
+    const returned = fn.body.body.at(-1);
+    if (returned?.type !== 'ReturnStatement') return [];
+    const captures = match(expr('(0,$react.useMemo)($derive,$dependencies)'), returned.argument);
+    if (!captures || captures.$derive.type !== 'ArrowFunctionExpression' || captures.$dependencies.type !== 'ArrayExpression') return [];
+    const callback = captures.$derive, terminal = callback.body.body?.at(-1)?.argument;
+    if (terminal?.type !== 'SequenceExpression' || terminal.expressions.at(-1).type !== 'Identifier') return [];
+    const rows = id(terminal.expressions.at(-1));
+    if (matches(callback.body, expr(`$ref.current=new Map(${rows}.map($entry=>[$entry.key,$entry]))`)).length !== 1) return [];
+    const projection = nodes(callback.body, node => node.type === 'ObjectExpression' &&
+      ['localConversations', 'pendingWorktrees', 'pendingThreadStarts', 'threadSortKey', 'clientThreadIdsByConversationId']
+        .every(key => node.properties.some(property => property.key?.name === key)));
+    if (projection.length !== 1 || !projection[0].properties.some(property => property.key?.name === 'localConversations' &&
+      property.value.name === fn.params[0].name)) return [];
+    return [{ node: fn, captures: { $react: captures.$react, $merge: fn.id } }];
+  });
+  return found.length ? one(found, 'projected history hook') : null;
+}
 function inlineHistoryPoint(source, tree, react, props) {
   const inline = functionWithProps(tree, props, fn => matches(fn.body, expr('$rows=$preview.map($callback)'), true)
     .some(found => found.captures.$callback.type === 'Identifier'));
@@ -324,7 +386,20 @@ function localHeaderDefinition(bytes, source, tree, merged) {
   const menu = functionWithProps(tree, ['localConversations', 'onClose', 'autoFocusSearch']);
   const locals = propertyBinding(menu, 'localConversations');
   one(matches(menu.body, expr(`${mergeName}(${locals})`), true), 'local menu history source');
-  const rows = one(matches(menu.body, expr('$rows.map($row=>(0,$jsx.jsx)($component,{item:$row,isActive:$row.kind===`local`&&$active===($row.pendingThreadStart?.clientThreadId??$row.conversation?.conversationId),onClose:$close,onActiveArchiveStart:$archive},$row.key))'), true), 'local menu row map');
+  const callbacks = ['$row.kind===`local`', '`local`===$row.kind'].map(kind =>
+    `$row=>(0,$jsx.jsx)($component,{item:$row,isActive:${kind}&&$active===($row.pendingThreadStart?.clientThreadId??$row.conversation?.conversationId),onClose:$close,onActiveArchiveStart:$archive},$row.key)`);
+  const inline = callbacks.flatMap(callback => matches(menu.body, expr(`$rows.map(${callback})`), true));
+  let rows;
+  if (inline.length) rows = one(inline, 'local menu row map');
+  else {
+    // Compiler updates can cache the row callback separately from its map.
+    // Follow that binding while preserving both native cache branches.
+    const renderer = one(callbacks.flatMap(callback => matches(menu.body, expr(callback), true)), 'local menu row callback');
+    const assigned = one(nodes(menu.body, node => node.type === 'AssignmentExpression' &&
+      node.right === renderer.node && node.left.type === 'Identifier', true), 'local menu callback binding');
+    const mapped = one(matches(menu.body, expr(`$rows.map(${id(assigned.left)})`), true), 'cached local menu row map');
+    rows = { ...mapped, captures: { ...mapped.captures, $jsx: renderer.captures.$jsx } };
+  }
   const cache = cacheInfo(menu), edits = [subscription(menu, reactNamespace(menu))];
   edits.push(replacement(rows.node, `codexScopePlsGroupHistoryRows(${id(rows.captures.$rows)},${text(source, rows.node)},${id(rows.captures.$jsx)},${scopeName})`));
   cacheGuard(menu, rows.node, cache, edits, source);

@@ -8,8 +8,8 @@ const { assetPath } = require('./moduleGraph');
 function receiptPath(host) { return `${host}.codex-scope-pls.installation.json`; }
 function validate(receipt, version) {
   const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-  if (![1, 2].includes(receipt?.schema) || typeof version !== 'string' || !/^\d[0-9A-Za-z.-]{0,127}$/.test(version) ||
-    receipt.version !== version || !Array.isArray(receipt.targets) || receipt.targets.length < 2 || receipt.targets.length > 4 ||
+  if (![1, 2, 3].includes(receipt?.schema) || typeof version !== 'string' || !/^\d[0-9A-Za-z.-]{0,127}$/.test(version) ||
+    receipt.version !== version || !Array.isArray(receipt.targets) || receipt.targets.length < 2 || receipt.targets.length > (receipt.schema === 3 ? 8 : 4) ||
     receipt.targets.some(target => !target || typeof target !== 'object' || Array.isArray(target))) {
     throw new Error('Invalid installation receipt');
   }
@@ -24,12 +24,22 @@ function validate(receipt, version) {
       target.patchedHashes.length < 1 || target.patchedHashes.length > 16 || !target.patchedHashes.every(hash))) {
     throw new Error('Invalid installation receipt targets');
   }
-  if (receipt.schema === 2) {
+  if (receipt.schema >= 2) {
     const roles = receipt.targets.flatMap(target => Array.isArray(target.roles) ? target.roles : []);
-    if (receipt.targets.some(target => !Array.isArray(target.roles) || target.roles.length === 0) ||
-      receipt.targets[0].roles.length !== 1 || receipt.targets[0].roles[0] !== 'host' || roles.length !== 4 ||
-      ['host', 'notifications', 'rows', 'history'].some(role => roles.filter(value => value === role).length !== 1)) {
+    const allowed = ['host', 'notifications', 'rows', 'history'];
+    if (receipt.targets.some(target => !Array.isArray(target.roles) || target.roles.length === 0 ||
+      new Set(target.roles).size !== target.roles.length || target.roles.some(role => !allowed.includes(role))) ||
+      receipt.targets[0].roles.length !== 1 || receipt.targets[0].roles[0] !== 'host' || roles.filter(role => role === 'host').length !== 1 ||
+      allowed.some(role => !roles.includes(role)) || receipt.schema === 2 && roles.length !== 4) {
       throw new Error('Invalid installation receipt roles');
+    }
+    if (receipt.schema === 3) for (const role of allowed) {
+      const copies = receipt.targets.filter(target => target.roles.includes(role));
+      if (copies.length < 2) continue;
+      const id = copies[0].moduleIds?.[role];
+      if (typeof id !== 'string' || !/^[A-Za-z0-9_$-]{1,128}$/.test(id) || copies.some(target => target.moduleIds?.[role] !== id)) {
+        throw new Error('Invalid installation receipt module copies');
+      }
     }
   }
   return receipt;

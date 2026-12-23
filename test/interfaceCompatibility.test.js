@@ -8,18 +8,21 @@ const { hostDefinition, notificationDefinition, rowDefinition } = require('../sr
 const { transform } = require('../src/patch/integrity');
 const fixture = name => fs.readFileSync(path.join(__dirname, 'fixtures', name));
 
-function hostHarness(bytes, mode = 'workspace') {
+function hostHarness(bytes, mode = 'workspace', globals = {}) {
   const callbacks = [];
   const disposable = { dispose() {} };
   const vscode = { workspace: {
     workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/a' } }],
     getConfiguration: () => ({ get: (key, fallback) => key === 'mode' ? mode : fallback }),
-    onDidChangeConfiguration: callback => { callbacks.push(callback); return disposable; },
+    onDidChangeConfiguration: callback => { callbacks.push(callback); return { dispose() {
+      const index = callbacks.indexOf(callback);
+      if (index >= 0) callbacks.splice(index, 1);
+    } }; },
     onDidChangeWorkspaceFolders: () => disposable
   } };
   const sandbox = { module: { exports: {} }, process, RS: 'provider', la: ['local'],
     i9e: id => `session:${id}`, a9e: preview => preview, Wge: 'version', Hge: 'session', Gge: 'flavor', Ah: value => value,
-    require: name => name === 'vscode' ? vscode : require(name) };
+    require: name => name === 'vscode' ? vscode : require(name), ...globals };
   const definition = hostDefinition(bytes);
   vm.runInNewContext(transform(bytes, definition).toString(), sandbox);
   const host = new sandbox.module.exports();
@@ -78,6 +81,55 @@ test('unknown or ambiguous native pickers remain stock while metadata and live p
     'this.alternative(request);return this.loadConversationItems(request)').replace('toChatSessionItem(t){',
     'async alternative(){return data.data.map(row=>({summary:row,item:this.toChatSessionItem(row)}))}toChatSessionItem(t){');
   assert.equal(hostDefinition(Buffer.from(duplicate)).nativeSessionDisplay, 'stock');
+});
+
+test('container initializer preserves native setup and delivers preferences until view disposal', async () => {
+  for (const direct of [false, true]) {
+    let bytes = fixture('containerHost.js');
+    if (direct) bytes = Buffer.from(bytes.toString()
+      .replace('initializeWebview(t)', 'initializeWebview(t,extra,unused)')
+      .replace('let{webview:r,onDidDispose:n}=t', 'let r=t.webview,n=t.onDidDispose'));
+    const sent = [], lifecycle = [], releases = [];
+    let starts = 0, stops = 0;
+    const { host, callbacks } = hostHarness(bytes, 'workspace', {
+      gt: { Uri: { joinPath: () => 'webview-root' } },
+      ej: class { start() { starts++; } dispose() { stops++; } },
+      XH: async (_uri, _view, meta) => `<html><head>${meta}</head></html>`
+    });
+    const view = { postMessage: async message => { sent.push(message); return true; },
+      onDidReceiveMessage: () => ({ dispose() {} }) };
+    const owner = { webview: view, onDidDispose(callback) {
+      // The vendor extracts this event as a function; our registration also
+      // preserves the container receiver when one is available.
+      if (lifecycle.length === 0) assert.equal(this, owner);
+      lifecycle.push(callback); return { dispose() {} };
+    } };
+    host.registerClientCoordinationForWebview = actual => assert.equal(actual, owner);
+    host.workerBusMessageHandler = { registerWebview: actual => assert.equal(actual, view) };
+    host.chunkedMessageSender = { dispose: actual => { assert.equal(actual, view); releases.push(actual); } };
+    await host.initializeWebview(owner, 'unused', () => { throw new Error('wrong disposal argument'); });
+    assert.equal(starts, 1);
+    assert.equal(view.options.enableScripts, true);
+    assert.match(view.html, /codex-scope-pls-view/);
+    assert.match(view.html, /name="stock"/);
+    assert.equal(lifecycle.length, 2);
+    callbacks[0]({ affectsConfiguration: name => name === 'codexScopePls.mode' });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, 'codex-scope-pls-view-scope');
+    assert.deepEqual(Array.from(sent[0].scope.roots), ['/a']);
+    for (const dispose of lifecycle) dispose();
+    assert.equal(callbacks.length, 0);
+    assert.equal(stops, 1);
+    assert.equal(releases.length, 1);
+  }
+});
+
+test('missing container properties and unsupported initializer signatures are refused', () => {
+  const source = fixture('containerHost.js').toString();
+  for (const changed of [source.replace('onDidDispose:n', 'onClose:n'),
+    source.replace('webview:r', 'view:r'), source.replace('async initializeWebview', 'initializeWebview').replace('await XH', 'XH')]) {
+    assert.throws(() => hostDefinition(Buffer.from(changed)), /Unrecognized webview initialization interface/);
+  }
 });
 
 test('notification additions run after native validation and independently require same-origin messages', () => {

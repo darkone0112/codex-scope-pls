@@ -6,6 +6,8 @@ const { sha256 } = require('./integrity');
 const { readReceipt } = require('./receipt');
 const { hostDefinition, notificationDefinition, rowDefinition, headerDefinition, combineDefinitions } = require('./structuralPoints');
 const { discoverModules } = require('./moduleGraph');
+const { parse } = require('./structure');
+const { roleModuleId } = require('./chunkGraph');
 
 async function readTarget(root, relativePath) {
   const target = path.join(root, relativePath);
@@ -48,13 +50,23 @@ function roleMatches(assets, cache = new Map()) {
     }
   }
   for (const [role, matches] of roles) {
-    if (matches.length > 1) throw new Error(`Ambiguous Codex ${role} role (matched ${matches.length})`);
+    if (matches.length > 1) {
+      // Rspack may ship several loaded copies of the SAME module. Every copy
+      // must independently match, and all patch points must lie in that module.
+      for (const match of matches) {
+        const source = match.bytes.toString('utf8');
+        match.moduleId = roleModuleId(parse(source), source, match.definition);
+      }
+      if (!matches[0].moduleId || matches.some(match => match.moduleId !== matches[0].moduleId)) {
+        throw new Error(`Ambiguous Codex ${role} role (matched ${matches.length})`);
+      }
+    }
   }
   return { roles, failures };
 }
 async function discoverRoleModules(read) {
   const cache = new Map();
-  return discoverModules(read, assets => [...roleMatches(assets, cache).roles.values()].every(matches => matches.length === 1),
+  return discoverModules(read, assets => [...roleMatches(assets, cache).roles.values()].every(matches => matches.length >= 1),
     bytes => roleChecks.some(check => check.candidate(bytes)));
 }
 // Also used by the Marketplace watcher: detection and syntax validation are
@@ -64,17 +76,20 @@ function recognize(host, assets) {
   const { roles, failures } = roleMatches(assets);
   const targets = new Map();
   for (const [role, matches] of roles) {
-    if (matches.length !== 1) {
+    if (!matches.length) {
       const errors = failures.get(role), shown = errors.slice(0, 3);
       throw new Error(`Unrecognized Codex ${role} role (matched ${matches.length}). ${shown.join('; ')}${errors.length > shown.length ? `; ${errors.length - shown.length} more candidate failures` : ''}`);
     }
-    const match = matches[0];
-    if (!targets.has(match.relativePath)) targets.set(match.relativePath, { bytes: match.bytes, definitions: [], roles: [] });
-    targets.get(match.relativePath).definitions.push(match.definition);
-    targets.get(match.relativePath).roles.push(role);
+    for (const match of matches) {
+      if (!targets.has(match.relativePath)) targets.set(match.relativePath, { bytes: match.bytes, definitions: [], roles: [], moduleIds: {} });
+      const target = targets.get(match.relativePath);
+      target.definitions.push(match.definition);
+      target.roles.push(role);
+      if (match.moduleId) target.moduleIds[role] = match.moduleId;
+    }
   }
   return [hostTarget, ...Array.from(targets, ([relativePath, target]) => ({
-    ...combineDefinitions(target.bytes, target.definitions), relativePath, roles: target.roles
+    ...combineDefinitions(target.bytes, target.definitions), relativePath, roles: target.roles, moduleIds: target.moduleIds
   }))];
 }
 async function structuralInstallation(root, profile, restoration = false) {
@@ -107,9 +122,11 @@ async function structuralInstallation(root, profile, restoration = false) {
   return withReceipt(profile, recognize(bytes, assets));
 }
 function withReceipt(profile, targets, previous) {
-  const value = { schema: 2, version: profile.version, targets: targets.map(target => ({
+  const duplicatedRoles = targets.flatMap(target => target.roles).length > 4;
+  const value = { schema: duplicatedRoles ? 3 : 2, version: profile.version, targets: targets.map(target => ({
     relativePath: target.relativePath, originalHash: target.originalHash,
     roles: target.roles,
+    ...(duplicatedRoles ? { moduleIds: target.moduleIds || {} } : {}),
     patchedHashes: [...new Set([...target.currentPatchedHashes, ...target.previousPatchedHashes])]
   })) };
   value.nativeSessionDisplay = targets[0].nativeSessionDisplay;
